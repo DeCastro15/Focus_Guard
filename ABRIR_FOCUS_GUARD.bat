@@ -1,2 +1,2 @@
 @echo off
-call "%~dp0run_focus_guard.bat"
+start "" powershell -STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0FocusGuard.ps1"

@@ -1,6 +1,9 @@
+import base64
 import ctypes
+import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import threading
@@ -11,7 +14,7 @@ from pathlib import Path
 from queue import Queue, Empty
 import tkinter as tk
 from tkinter import END, BOTH, LEFT, RIGHT, X, Y, Tk, StringVar, BooleanVar
-from tkinter import messagebox
+from tkinter import messagebox, simpledialog
 from tkinter import ttk
 
 
@@ -171,6 +174,95 @@ def normalize_app_rules(values):
     return sorted(rules.values(), key=lambda item: item["name"])
 
 
+def normalize_site_rule(value):
+    """Normalize a site entry (string or dict) to the canonical object form."""
+    if isinstance(value, str):
+        name = normalize_domain(value)
+        if not name:
+            return None
+        return {"name": name, "mode": APP_MODE_FOCUS, "allowed_days": [], "allowed_dates": []}
+    if not isinstance(value, dict):
+        return None
+    raw_name = value.get("name") or value.get("site") or value.get("domain") or ""
+    name = normalize_domain(str(raw_name))
+    if not name:
+        return None
+    mode = value.get("mode", APP_MODE_FOCUS)
+    if mode not in MODE_LABELS:
+        mode = APP_MODE_FOCUS
+    return {
+        "name": name,
+        "mode": mode,
+        "allowed_days": normalize_day_indexes(value.get("allowed_days", [])),
+        "allowed_dates": normalize_dates(value.get("allowed_dates", [])),
+    }
+
+
+def normalize_site_rules(values):
+    """Normalize a list of site entries, deduplicating by name."""
+    rules = {}
+    for value in values or []:
+        rule = normalize_site_rule(value)
+        if rule:
+            rules[rule["name"]] = rule
+    return sorted(rules.values(), key=lambda item: item["name"])
+
+
+# ---------------------------------------------------------------------------
+# Password helpers (PBKDF2-HMAC-SHA256, compatible with FocusGuard.ps1 on PS7+)
+# ---------------------------------------------------------------------------
+_PBKDF2_ITERATIONS = 260_000
+
+
+def _hash_password(password: str, salt_b64: str) -> str:
+    salt = base64.b64decode(salt_b64)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PBKDF2_ITERATIONS)
+    return base64.b64encode(dk).decode()
+
+
+def verify_or_create_password(config: dict, parent) -> bool:
+    """Prompt for password, creating it if not yet set. Returns True on success."""
+    pwd = config.setdefault("password", {"salt": "", "hash": ""})
+    stored_hash = pwd.get("hash", "")
+
+    if not stored_hash:
+        pw1 = simpledialog.askstring(
+            "Criar senha do app",
+            "Crie uma senha para proteger regras permanentes:",
+            parent=parent,
+            show="*",
+        )
+        if not pw1:
+            return False
+        pw2 = simpledialog.askstring(
+            "Confirmar senha",
+            "Confirme a senha:",
+            parent=parent,
+            show="*",
+        )
+        if pw1 != pw2:
+            messagebox.showerror("Erro", "As senhas não conferem.", parent=parent)
+            return False
+        salt_bytes = secrets.token_bytes(16)
+        salt_b64 = base64.b64encode(salt_bytes).decode()
+        pwd["salt"] = salt_b64
+        pwd["hash"] = _hash_password(pw1, salt_b64)
+        return True
+
+    pw = simpledialog.askstring(
+        "Senha do app",
+        "Digite a senha para alterar regras permanentes:",
+        parent=parent,
+        show="*",
+    )
+    if not pw:
+        return False
+    if _hash_password(pw, pwd["salt"]) != stored_hash:
+        messagebox.showerror("Senha incorreta", "Senha incorreta.", parent=parent)
+        return False
+    return True
+
+
 def day_text(days):
     days = normalize_day_indexes(days)
     if not days:
@@ -222,6 +314,7 @@ def load_config():
         return default_config
 
     data.setdefault("sites", [])
+    data["sites"] = normalize_site_rules(data["sites"])
     data.setdefault("apps", [])
     data["apps"] = normalize_app_rules(data["apps"])
     data.setdefault("usage", {})
@@ -271,6 +364,13 @@ def apply_site_blocks(domains):
         backup_path.write_text(hosts_text, encoding="utf-8")
     except OSError:
         pass
+    # Keep only the 3 most recent backups to avoid accumulation
+    try:
+        old_backups = sorted(hosts_path.parent.glob("hosts.focus_guard_backup_*"))
+        for stale in old_backups[:-3]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
     hosts_path.write_text(clean_text + block, encoding="utf-8")
     flush_dns()
     return len(blocked_domains)
@@ -288,7 +388,7 @@ def remove_site_blocks():
 def flush_dns():
     if not is_windows():
         return
-    creation_flags = 0x08000000 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    creation_flags = subprocess.CREATE_NO_WINDOW
     try:
         subprocess.run(
             ["ipconfig", "/flushdns"],
@@ -464,6 +564,8 @@ class FocusGuardApp:
         self._last_sample_time = time.monotonic()
         self._last_save_time = time.monotonic()
         self._splash_step = 0
+        self._usage_dirty = False   # flag: usage treeview needs refresh
+        self._kill_tick = 0         # counter: only scan processes every N ticks
 
         self.configure_styles()
         self.build_splash()
@@ -802,9 +904,16 @@ class FocusGuardApp:
             self.set_status("Site invalido.")
             return
         with self.config_lock:
-            if domain not in self.config["sites"]:
-                self.config["sites"].append(domain)
-                self.config["sites"].sort()
+            existing_names = [s["name"] for s in self.config["sites"]]
+            if domain not in existing_names:
+                new_rule = {
+                    "name": domain,
+                    "mode": APP_MODE_FOCUS,
+                    "allowed_days": [],
+                    "allowed_dates": [],
+                }
+                self.config["sites"].append(new_rule)
+                self.config["sites"].sort(key=lambda s: s["name"])
                 save_config(self.config)
         self.site_entry.delete(0, END)
         self.refresh_lists()
@@ -814,9 +923,12 @@ class FocusGuardApp:
         selection = list(self.site_list.curselection())
         if not selection:
             return
-        selected_values = [self.site_list.get(index) for index in selection]
+        selected_names = [self.site_list.get(index) for index in selection]
         with self.config_lock:
-            self.config["sites"] = [site for site in self.config["sites"] if site not in selected_values]
+            self.config["sites"] = [
+                site for site in self.config["sites"]
+                if site["name"] not in selected_names
+            ]
             save_config(self.config)
         self.refresh_lists()
         self.set_status("Site removido.")
@@ -827,6 +939,16 @@ class FocusGuardApp:
             self.set_status("App invalido.")
             return
         mode = LABEL_TO_MODE.get(self.app_mode.get(), APP_MODE_FOCUS)
+        # Password required when creating/editing an "always" rule, or replacing one
+        with self.config_lock:
+            old_rule = next((r for r in self.config["apps"] if r["name"] == app_name), None)
+        needs_password = (mode == APP_MODE_ALWAYS) or (old_rule and old_rule.get("mode") == APP_MODE_ALWAYS)
+        if needs_password:
+            with self.config_lock:
+                cfg_snapshot = self.config
+            if not verify_or_create_password(cfg_snapshot, self.root):
+                self.set_status("Alteracao protegida cancelada.")
+                return
         allowed_days = [index for index, var in enumerate(self.day_vars) if var.get()] if mode == APP_MODE_ALWAYS else []
         allowed_dates = normalize_dates(split_dates_text(self.app_dates.get())) if mode == APP_MODE_ALWAYS else []
         rule = {"name": app_name, "mode": mode, "allowed_days": allowed_days, "allowed_dates": allowed_dates}
